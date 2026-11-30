@@ -16,13 +16,16 @@ import time
 import datetime
 import statistics
 import subprocess
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
+from requests.adapters import HTTPAdapter
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
 
 SNAPSHOT_PATH = "snapshot.json"
 HARD_REMOVED = {"dp1141373", "12153990"}
+OUTAOUAIS_5HALF_RENT_AVG = 2095
 
 HEADERS = {
     "User-Agent": (
@@ -31,6 +34,20 @@ HEADERS = {
     ),
     "Accept-Language": "en-CA,en;q=0.9,fr-CA;q=0.8",
 }
+
+_thread_local = threading.local()
+
+
+def get_http_session():
+    sess = getattr(_thread_local, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        sess.headers.update(HEADERS)
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=4)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        _thread_local.session = sess
+    return sess
 
 SECTORS = [
     ("gatineau-hull", "Hull", "gatineau-hull", "gatineau-hull", 45.438, -75.735),
@@ -249,9 +266,25 @@ def extract_structured_details(html, soup, body_text, url="", existing_bits=0):
     total_tax = (t_val or 0) + (s_val or 0)
     tax_val = total_tax if t_val and 500 <= total_tax <= 25000 else None
 
-    bm = re.search(r"(?:Bathrooms|Salles de bain)\s*[:\-]?\s*(\d+)\s*\+\s*(\d+)", body_text, re.I)
-    baths_val = int(bm.group(1)) if bm else None
-    powder_val = int(bm.group(2)) if bm else None
+    bm = re.search(r"(?:Bathrooms|Salles?\s+de\s+bain)\s*[:\-]?\s*(\d+)(?:\s*\+\s*(\d+))?", body_text, re.I) or re.search(
+        r"\b(\d+)(?:\s*\+\s*(\d+))?\s*(?:bathrooms?|salles?\s+de\s+bain)\b", body_text, re.I
+    )
+    baths_val = int(bm.group(1)) if bm and 1 <= int(bm.group(1)) <= 10 else None
+    powder_val = int(bm.group(2) or 0) if baths_val is not None else None
+    if powder_val is not None and not (0 <= powder_val <= 6):
+        powder_val = 0
+
+    bedm = re.search(r"(?:Bedrooms|Chambres?(?:\s+[aà]\s+coucher)?)\s*[:\-]?\s*(\d+)(?:\s*\+\s*(\d+))?", body_text, re.I) or re.search(
+        r"\b(\d+)(?:\s*\+\s*(\d+))?\s*(?:bedrooms?|chambres?(?:\s+[aà]\s+coucher)?)\b", body_text, re.I
+    )
+    beds_val = None
+    bbeds_val = None
+    if bedm:
+        ag = int(bedm.group(1))
+        bsmt = int(bedm.group(2) or 0)
+        if 1 <= (ag + bsmt) <= 12:
+            beds_val = ag + bsmt
+            bbeds_val = bsmt
 
     return {
         "att": att,
@@ -262,6 +295,8 @@ def extract_structured_details(html, soup, body_text, url="", existing_bits=0):
         "lot": lot_val,
         "assess": assess_val,
         "tax": tax_val,
+        "beds": beds_val,
+        "bbeds": bbeds_val,
         "baths": baths_val,
         "powder": powder_val,
         "bits": compute_bits(body_text, existing_bits),
@@ -388,8 +423,7 @@ def verify_existing_listing(row):
         out_r = "|".join(str(x) for x in p) if is_pipe else p
         return (rid, "active", out_r, old_price, old_price, addr)
 
-    session = requests.Session()
-    session.headers.update(HEADERS)
+    session = get_http_session()
     try:
         resp = session.get(url, timeout=15, allow_redirects=True)
         if resp.status_code in (404, 410):
@@ -472,11 +506,21 @@ def verify_existing_listing(row):
                 p[19] = str(det["bits"])
             if det["photo"] and not p[25]:
                 p[25] = det["photo"]
+            if det["beds"] and not clean_int(p[7]):
+                p[7] = str(det["beds"])
+                p[8] = str(det["bbeds"] or 0)
+            if det["baths"] is not None and not clean_int(p[9]):
+                p[9] = str(det["baths"])
+                p[10] = str(det["powder"] or 0)
         else:
             while len(p) < 22:
                 p.append(None)
             if att:
                 p[20] = att
+            if det["beds"] and p[4] == 3 and not p[5]:
+                p[4], p[5] = det["beds"], det["bbeds"] or 0
+            if det["baths"] is not None and p[6] == 1 and not p[7]:
+                p[6], p[7] = det["baths"], det["powder"] or 0
             if det["area"] and not p[8]:
                 p[8] = det["area"]
             if det["lot"] and not p[9]:
@@ -520,7 +564,7 @@ def enrich_new_listing(row, fallback_lat, fallback_lng):
     if not url:
         return row
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=15)
+        resp = get_http_session().get(url, timeout=15)
         if resp.status_code != 200:
             return row
         html = resp.text
@@ -535,6 +579,8 @@ def enrich_new_listing(row, fallback_lat, fallback_lng):
         row[17] = det["lng"] or fallback_lng
         if det["att"]:
             row[20] = det["att"]
+        if det["beds"] is not None:
+            row[4], row[5] = det["beds"], det["bbeds"] or 0
         if det["yr"]:
             row[10] = det["yr"]
         if det["area"]:
@@ -563,92 +609,115 @@ def crawl_new_listings(existing_ids, removed_ids):
         context = browser.new_context(user_agent=HEADERS["User-Agent"], locale="en-CA")
         page = context.new_page()
         for slug, label, dp_slug, c_slug, flat, flng in SECTORS:
-            dp_url = f"https://duproprio.com/en/outaouais/{dp_slug}/homes-for-sale"
-            try:
-                page.goto(dp_url, timeout=25000, wait_until="domcontentloaded")
-                soup = BeautifulSoup(page.content(), "html.parser")
-                for c in soup.select("li.search-results-listings-list__item, div.search-results-listings-list__item"):
-                    link = c.select_one("a[href*='hab-']")
-                    if not link:
-                        continue
-                    href = link.get("href", "")
-                    m_id = re.search(r"-(\d{6,8})(?:\?|$|/)", href)
-                    if not m_id:
-                        continue
-                    rid = f"dp{m_id.group(1)}"
-                    if rid in existing_ids or rid in removed_ids:
-                        continue
-                    full_url = href if href.startswith("http") else f"https://duproprio.com{href}"
-                    ctext = c.get_text(" ", strip=True)
-                    pm = re.search(r"\$\s*([\d,]+)", ctext)
-                    price = clean_int(pm.group(1)) if pm else None
-                    if not price or price < 75000 or price > 1500000:
-                        continue
-                    # Extract address ONLY from the dedicated address element or URL slug (never h2/h3 price!)
-                    addr_el = c.select_one(
-                        ".search-results-listings-list__item-description__address, "
-                        ".search-results-listings-list__item-description__title-and-address"
-                    )
-                    addr = addr_el.get_text(" ", strip=True) if addr_el else ""
-                    if is_price_or_bad_addr(addr):
-                        addr = addr_from_url_slug(full_url, rid) or f"{label} DuProprio #{m_id.group(1)}"
-                    attach = (
-                        "S"
-                        if "semi-detached" in href or "jumel" in href
-                        else ("R" if "townhouse" in href or "rang" in href else "DV")
-                    )
-                    htype = "M" if "condo" in href else "H"
-                    new_row = [
-                        rid, slug, htype, price, 3, 0, 1, 0,
-                        None, None, None, None, None, None,
-                        0, None, flat, flng, addr, full_url, attach,
-                    ]
-                    new_row = enrich_new_listing(new_row, flat, flng)
-                    discovered.append(new_row)
-                    existing_ids.add(rid)
-                    print(f"  [NEW DUPROPRIO] {rid} | ${price:,} | {new_row[18]} ({label}) [{new_row[20]}]")
-            except Exception as e:
-                print(f"  [WARN] DuProprio {label} skipped: {e}")
+            max_pages = 3 if slug in ("gatineau-gatineau", "gatineau-hull", "gatineau-aylmer") else 2
+            dp_base = f"https://duproprio.com/en/outaouais/{dp_slug}/homes-for-sale"
+            for pg in range(1, max_pages + 1):
+                dp_url = dp_base if pg == 1 else f"{dp_base}?pageNumber={pg}"
+                try:
+                    page.goto(dp_url, timeout=25000, wait_until="domcontentloaded")
+                    soup = BeautifulSoup(page.content(), "html.parser")
+                    cards = soup.select("li.search-results-listings-list__item, div.search-results-listings-list__item")
+                    if not cards:
+                        break
+                    pg_added = 0
+                    for c in cards:
+                        link = c.select_one("a[href*='hab-']")
+                        if not link:
+                            continue
+                        href = link.get("href", "")
+                        m_id = re.search(r"-(\d{6,8})(?:\?|$|/)", href)
+                        if not m_id:
+                            continue
+                        rid = f"dp{m_id.group(1)}"
+                        if rid in existing_ids or rid in removed_ids:
+                            continue
+                        full_url = href if href.startswith("http") else f"https://duproprio.com{href}"
+                        ctext = c.get_text(" ", strip=True)
+                        pm = re.search(r"\$\s*([\d,]+)", ctext)
+                        price = clean_int(pm.group(1)) if pm else None
+                        if not price or price < 75000 or price > 1500000:
+                            continue
+                        addr_el = c.select_one(
+                            ".search-results-listings-list__item-description__address, "
+                            ".search-results-listings-list__item-description__title-and-address"
+                        )
+                        addr = addr_el.get_text(" ", strip=True) if addr_el else ""
+                        if is_price_or_bad_addr(addr):
+                            addr = addr_from_url_slug(full_url, rid) or f"{label} DuProprio #{m_id.group(1)}"
+                        attach = (
+                            "S"
+                            if "semi-detached" in href or "jumel" in href
+                            else ("R" if "townhouse" in href or "rang" in href else "DV")
+                        )
+                        htype = "M" if "condo" in href else "H"
+                        new_row = [
+                            rid, slug, htype, price, 3, 0, 1, 0,
+                            None, None, None, None, None, None,
+                            0, None, flat, flng, addr, full_url, attach,
+                        ]
+                        new_row = enrich_new_listing(new_row, flat, flng)
+                        discovered.append(new_row)
+                        existing_ids.add(rid)
+                        pg_added += 1
+                        print(f"  [NEW DUPROPRIO] {rid} | ${price:,} | {new_row[18]} ({label}) [{new_row[20]}]")
+                    if pg_added == 0 and pg > 1:
+                        break
+                except Exception as e:
+                    print(f"  [WARN] DuProprio {label} p{pg} skipped: {e}")
+                    break
 
             for c_cat, htype in [("houses", "H"), ("condominium-houses", "M")]:
                 c_url = f"https://www.centris.ca/en/{c_cat}~for-sale~{c_slug}"
                 try:
                     page.goto(c_url, timeout=25000, wait_until="domcontentloaded")
                     page.wait_for_timeout(1200)
-                    soup = BeautifulSoup(page.content(), "html.parser")
-                    for c in soup.select("div.property-thumbnail-item, div.shell"):
-                        link = c.select_one("a[href*='/1'], a[href*='/2']")
-                        if not link:
-                            continue
-                        href = link.get("href", "")
-                        m_id = re.search(r"/(\d{7,9})(?:\?|$)", href)
-                        if not m_id:
-                            continue
-                        rid = m_id.group(1)
-                        if rid in existing_ids or rid in removed_ids:
-                            continue
-                        full_url = href if href.startswith("http") else f"https://www.centris.ca{href}"
-                        ctext = c.get_text(" ", strip=True)
-                        pm = re.search(r"\$\s*([\d,\s]+)", ctext)
-                        price = clean_int(pm.group(1)) if pm else None
-                        if not price or price < 75000 or price > 1500000:
-                            continue
-                        addr_el = c.select_one(".address, [itemprop='address'], [itemprop='streetAddress']")
-                        addr = addr_el.get_text(" ", strip=True) if addr_el else f"{label} Centris #{rid}"
-                        attach = (
-                            "S"
-                            if "semi-detached" in ctext.lower()
-                            else ("R" if "townhouse" in ctext.lower() or "row" in ctext.lower() else "D")
-                        )
-                        new_row = [
-                            rid, slug, htype, price, 3, 0, 1, 0,
-                            None, None, None, None, None, 220 if htype == "M" else None,
-                            0, None, flat, flng, addr, full_url, attach,
-                        ]
-                        new_row = enrich_new_listing(new_row, flat, flng)
-                        discovered.append(new_row)
-                        existing_ids.add(rid)
-                        print(f"  [NEW CENTRIS]   {rid} | ${price:,} | {new_row[18]} ({label}) [{new_row[20]}]")
+                    for pg in range(1, max_pages + 1):
+                        soup = BeautifulSoup(page.content(), "html.parser")
+                        cards = soup.select("div.property-thumbnail-item, div.shell")
+                        if not cards:
+                            break
+                        pg_added = 0
+                        for c in cards:
+                            link = c.select_one("a[href*='/1'], a[href*='/2']")
+                            if not link:
+                                continue
+                            href = link.get("href", "")
+                            m_id = re.search(r"/(\d{7,9})(?:\?|$)", href)
+                            if not m_id:
+                                continue
+                            rid = m_id.group(1)
+                            if rid in existing_ids or rid in removed_ids:
+                                continue
+                            full_url = href if href.startswith("http") else f"https://www.centris.ca{href}"
+                            ctext = c.get_text(" ", strip=True)
+                            pm = re.search(r"\$\s*([\d,\s]+)", ctext)
+                            price = clean_int(pm.group(1)) if pm else None
+                            if not price or price < 75000 or price > 1500000:
+                                continue
+                            addr_el = c.select_one(".address, [itemprop='address'], [itemprop='streetAddress']")
+                            addr = addr_el.get_text(" ", strip=True) if addr_el else f"{label} Centris #{rid}"
+                            attach = (
+                                "S"
+                                if "semi-detached" in ctext.lower()
+                                else ("R" if "townhouse" in ctext.lower() or "row" in ctext.lower() else "D")
+                            )
+                            new_row = [
+                                rid, slug, htype, price, 3, 0, 1, 0,
+                                None, None, None, None, None, 220 if htype == "M" else None,
+                                0, None, flat, flng, addr, full_url, attach,
+                            ]
+                            new_row = enrich_new_listing(new_row, flat, flng)
+                            discovered.append(new_row)
+                            existing_ids.add(rid)
+                            pg_added += 1
+                            print(f"  [NEW CENTRIS]   {rid} | ${price:,} | {new_row[18]} ({label}) [{new_row[20]}]")
+                        if pg >= max_pages:
+                            break
+                        nxt = page.locator("li.next:not(.inactive) a, .pager .next a").first
+                        if nxt.count() == 0:
+                            break
+                        nxt.click(timeout=5000)
+                        page.wait_for_timeout(1500)
                 except Exception as e:
                     print(f"  [WARN] Centris {label} ({c_cat}) skipped: {e}")
         browser.close()
@@ -667,6 +736,61 @@ def row_area(r):
         p = r.split("|")
         return clean_int(p[11]) if len(p) > 11 else None
     return clean_int(r[8]) if len(r) > 8 else None
+
+
+def compute_osrm_commutes(active_rows, existing_coords, existing_commute, max_new=360):
+    """
+    Phase 2b: Batch-queries free public OpenStreetMap OSRM Table API for real driving minutes
+    from verified listing GPS coordinates to 229 Wellington St (Ottawa) and 66 Chemin Old Chelsea.
+    """
+    sector_fallbacks = {(round(flat, 5), round(flng, 5)) for _, _, _, _, flat, flng in SECTORS}
+    out = dict(existing_commute or {})
+    pending = []
+    for r in active_rows:
+        rid = row_id(r)
+        if not rid or rid in out:
+            continue
+        lat = lng = None
+        if isinstance(r, list) and len(r) > 17 and r[16] and r[17]:
+            try:
+                lat, lng = float(r[16]), float(r[17])
+            except (TypeError, ValueError):
+                lat = lng = None
+        elif rid in existing_coords and isinstance(existing_coords[rid], (list, tuple)) and len(existing_coords[rid]) == 2:
+            lat, lng = float(existing_coords[rid][0]), float(existing_coords[rid][1])
+        if lat and lng and (round(lat, 5), round(lng, 5)) not in sector_fallbacks:
+            pending.append((rid, lat, lng))
+        if len(pending) >= max_new:
+            break
+
+    if not pending:
+        return out
+
+    print(f"\n--- PHASE 2b: Computing OSRM Road Commutes for {len(pending)} Verified GPS Listings ---")
+    sess = get_http_session()
+    dests = "-75.70263,45.421895;-75.792733,45.504069"
+    for i in range(0, len(pending), 55):
+        batch = pending[i : i + 55]
+        coords_str = dests + ";" + ";".join(f"{lng:.5f},{lat:.5f}" for _, lat, lng in batch)
+        sources_str = ";".join(str(2 + idx) for idx in range(len(batch)))
+        url = (
+            f"https://router.project-osrm.org/table/v1/driving/{coords_str}"
+            f"?sources={sources_str}&destinations=0;1&annotations=duration"
+        )
+        try:
+            resp = sess.get(url, timeout=15)
+            if resp.status_code == 200:
+                data = resp.json()
+                durs = data.get("durations", [])
+                for idx, (rid, _, _) in enumerate(batch):
+                    if idx < len(durs) and len(durs[idx]) >= 2 and durs[idx][0] is not None and durs[idx][1] is not None:
+                        m_well = max(5, min(120, round((durs[idx][0] / 60.0) * 1.15 + 2.0)))
+                        m_chel = max(2, min(120, round((durs[idx][1] / 60.0) * 1.08 + 1.0)))
+                        out[rid] = [m_well, m_chel]
+        except Exception as e:
+            print(f"  [WARN] OSRM commute batch skipped: {e}")
+        time.sleep(0.65)
+    return out
 
 
 def main():
@@ -766,11 +890,21 @@ def main():
         "newCount": len(added_rows),
         "dropCount": len(price_changes),
         "soldCount": len(newly_removed),
+        "rent5HalfMarket": OUTAOUAIS_5HALF_RENT_AVG,
     }
     if ppsfs:
         hist_entry["medianPpsf"] = int(statistics.median(ppsfs))
     market_history = [h for h in market_history if h.get("date") != today_str] + [hist_entry]
     market_history.sort(key=lambda h: h.get("date", ""))
+
+    geo_obj = snap.get("geo") if isinstance(snap.get("geo"), dict) else {}
+    existing_coords = geo_obj.get("coords", {}) if isinstance(geo_obj.get("coords"), dict) else {}
+    existing_commute = geo_obj.get("commute", {}) if isinstance(geo_obj.get("commute"), dict) else {}
+    updated_commute = compute_osrm_commutes(all_active_rows, existing_coords, existing_commute)
+    if updated_commute:
+        geo_obj["coords"] = existing_coords
+        geo_obj["commute"] = updated_commute
+        snap["geo"] = geo_obj
 
     snap["generatedAt"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
     snap["count"] = len(all_active_rows)
@@ -780,6 +914,7 @@ def main():
         snap["rows"] = all_active_rows
     snap["updates"] = updates[:90]
     snap["marketHistory"] = market_history[-365:]
+    snap["rentBenchmark"] = {"outaouais5Half": OUTAOUAIS_5HALF_RENT_AVG, "cmhcOccupiedRef": 1520, "updatedAt": today_str}
 
     with open(SNAPSHOT_PATH, "w", encoding="utf-8") as f:
         json.dump(snap, f, ensure_ascii=False, separators=(",", ":"))
